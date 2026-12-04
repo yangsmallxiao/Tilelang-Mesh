@@ -603,6 +603,22 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
     return false;
   }
 
+  // SUVM AliasAnalysis treats differing shift_memtensor offsets on the same
+  // storage as MayAlias before it compares tile indices. Match that rule when
+  // a pending multicast or its consumer shares storage with another async op.
+  const auto link_units = kSunmmioSyncHlink | kSunmmioSyncVlink;
+  if (((lhs.units | rhs.units) & link_units) != kSunmmioSyncNone &&
+      lhs.producer_kind == AccessProducerKind::kAsync &&
+      rhs.producer_kind == AccessProducerKind::kAsync) {
+    const PrimExpr left_offset =
+        lhs.extra_byte_offset.defined() ? lhs.extra_byte_offset : PrimExpr(0);
+    const PrimExpr right_offset =
+        rhs.extra_byte_offset.defined() ? rhs.extra_byte_offset : PrimExpr(0);
+    if (!analyzer->CanProveEqual(left_offset, right_offset)) {
+      return true;
+    }
+  }
+
   BufferRegion left_region(lhs.buffer, lhs.region);
   BufferRegion right_region(rhs.buffer, rhs.region);
   std::optional<SunmmioPhysicalRegion> left_physical =

@@ -56,7 +56,7 @@ def _broadcast(src, dst, *, direction=0, mask=15, src_core=None):
     )
 
 
-def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core=None):
+def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core=None, src_offset_byte=0):
     args = [
         src_region,
         dst_region,
@@ -65,7 +65,7 @@ def _broadcast_regions(src_region, dst_region, *, direction=0, mask=15, src_core
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
         tvm.tir.IntImm("int64", -1),
         mask if isinstance(mask, tvm.tir.PrimExpr) else tvm.tir.IntImm("int64", mask),
-        tvm.tir.IntImm("int32", 0),
+        tvm.tir.IntImm("int32", src_offset_byte),
     ]
     if src_core is not None:
         args.append(src_core if isinstance(src_core, tvm.tir.PrimExpr) else tvm.tir.IntImm("int32", src_core))
@@ -185,7 +185,7 @@ def _make_physical_view_module(second_offset, *, first_src_offset_byte=0):
     return tvm.tir.transform.BindTarget(_target())(tvm.IRModule({"main": function}))
 
 
-def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None):
+def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None, multicast=False):
     source_data = _pointer_var("source", scope="global")
     backing_data = _pointer_var("backing")
     sink_data = _pointer_var("sink", scope="shared.asram")
@@ -217,14 +217,14 @@ def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None):
             tvm.tir.IntImm("int32", 32),
         )
 
+    read_src, read_dst = region(backing, 1, 0), region(sink, 2, 0)
+    if multicast:
+        read = _broadcast_regions(read_src, read_dst, src_offset_byte=src_offset_byte)
+    else:
+        read = _dma_regions(read_src, read_dst, unit="odma1", src_offset_byte=src_offset_byte)
     body = tvm.tir.SeqStmt(
         [
-            _dma_regions(
-                region(backing, 1, 0),
-                region(sink, 2, 0),
-                unit="odma1",
-                src_offset_byte=src_offset_byte,
-            ),
+            read,
             _dma_regions(
                 region(source, 1, 0),
                 region(backing, 2, 1),
@@ -429,6 +429,12 @@ def test_dma_source_byte_offset_controls_physical_overlap(second_offset, expecte
 def test_dma_source_byte_offset_shifts_regions_of_same_buffer(src_offset_byte, expected_syncs):
     result = _apply(_make_same_buffer_offset_module(src_offset_byte))
     assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+
+
+@pytest.mark.parametrize("src_offset_byte,expected_syncs", [(0, []), (1024, ["T.sunmmio_sync(8)"])])
+def test_dma_waits_for_shifted_multicast_read(src_offset_byte, expected_syncs):
+    mod = _make_same_buffer_offset_module(src_offset_byte, multicast=True)
+    assert _call_lines(_apply(mod), "T.sunmmio_sync") == expected_syncs
 
 
 def test_noninjective_stride_keeps_wait_for_logically_disjoint_regions():
