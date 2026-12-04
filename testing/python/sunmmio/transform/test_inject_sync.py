@@ -197,7 +197,7 @@ def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None, multi
     }
     if stage_stride is not None:
         backing_kwargs["strides"] = [stage_stride, 32, 1]
-    backing = tvm.tir.decl_buffer((2, 32, 32), "bfloat16", **backing_kwargs)
+    backing = tvm.tir.decl_buffer((3 if multicast else 2, 32, 32), "bfloat16", **backing_kwargs)
     sink = tvm.tir.decl_buffer(
         (1, 32, 32),
         "bfloat16",
@@ -217,7 +217,7 @@ def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None, multi
             tvm.tir.IntImm("int32", 32),
         )
 
-    read_src, read_dst = region(backing, 1, 0), region(sink, 2, 0)
+    read_src, read_dst = region(backing, 1, 1 if multicast else 0), region(sink, 2, 0)
     if multicast:
         read = _broadcast_regions(read_src, read_dst, src_offset_byte=src_offset_byte)
     else:
@@ -227,13 +227,16 @@ def _make_same_buffer_offset_module(src_offset_byte, *, stage_stride=None, multi
             read,
             _dma_regions(
                 region(source, 1, 0),
-                region(backing, 2, 1),
+                region(backing, 2, 0 if multicast else 1),
                 unit="odma0",
             ),
         ]
     )
     for buffer in reversed([source, backing, sink]):
         body = tvm.tir.DeclBuffer(buffer, body)
+    if multicast:
+        block = tvm.te.thread_axis("blockIdx.x")
+        body = tvm.tir.AttrStmt(block, "thread_extent", tvm.tir.IntImm("int32", 16), body)
     function = (
         tvm.tir.PrimFunc([source_data, backing_data, sink_data], body)
         .with_attr("global_symbol", "main")
@@ -402,21 +405,15 @@ def test_physical_view_elem_offset_controls_overlap(second_offset, expected_sync
     assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
 
 
-@pytest.mark.parametrize(
-    "second_offset,expected_syncs",
-    [
-        (1024, ["T.sunmmio_sync(2)"]),
-        (1536, []),
-    ],
-)
-def test_dma_source_byte_offset_controls_physical_overlap(second_offset, expected_syncs):
+@pytest.mark.parametrize("second_offset", [1024, 1536])
+def test_dma_source_shift_requires_wait_even_across_disjoint_tiles(second_offset):
     result = _apply(
         _make_physical_view_module(
             second_offset,
             first_src_offset_byte=1024,
         )
     )
-    assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
+    assert _call_lines(result, "T.sunmmio_sync") == ["T.sunmmio_sync(2)"]
 
 
 @pytest.mark.parametrize(
@@ -431,10 +428,13 @@ def test_dma_source_byte_offset_shifts_regions_of_same_buffer(src_offset_byte, e
     assert _call_lines(result, "T.sunmmio_sync") == expected_syncs
 
 
-@pytest.mark.parametrize("src_offset_byte,expected_syncs", [(0, []), (1024, ["T.sunmmio_sync(8)"])])
-def test_dma_waits_for_shifted_multicast_read(src_offset_byte, expected_syncs):
+@pytest.mark.parametrize("src_offset_byte,wait_before_copy", [(0, False), (1024, True)])
+def test_dma_waits_for_shifted_multicast_read(src_offset_byte, wait_before_copy):
     mod = _make_same_buffer_offset_module(src_offset_byte, multicast=True)
-    assert _call_lines(_apply(mod), "T.sunmmio_sync") == expected_syncs
+    lines = _apply(mod).script().splitlines()
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    first_dma = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    assert any("T.sunmmio_sync(8)" in line for line in lines[broadcast + 1 : first_dma]) == wait_before_copy
 
 
 def test_noninjective_stride_keeps_wait_for_logically_disjoint_regions():

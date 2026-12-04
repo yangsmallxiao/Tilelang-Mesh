@@ -604,11 +604,9 @@ bool AccessRegionsMayOverlap(const UnitAccess &lhs, const UnitAccess &rhs,
   }
 
   // SUVM AliasAnalysis treats differing shift_memtensor offsets on the same
-  // storage as MayAlias before it compares tile indices. Match that rule when
-  // a pending multicast or its consumer shares storage with another async op.
-  const auto link_units = kSunmmioSyncHlink | kSunmmioSyncVlink;
-  if (((lhs.units | rhs.units) & link_units) != kSunmmioSyncNone &&
-      lhs.producer_kind == AccessProducerKind::kAsync &&
+  // storage as MayAlias before it compares tile indices. Match that rule for
+  // async accesses so a wait is emitted even when their logical slots differ.
+  if (lhs.producer_kind == AccessProducerKind::kAsync &&
       rhs.producer_kind == AccessProducerKind::kAsync) {
     const PrimExpr left_offset =
         lhs.extra_byte_offset.defined() ? lhs.extra_byte_offset : PrimExpr(0);
