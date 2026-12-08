@@ -63,6 +63,8 @@ struct SunmmioMlirContext {
   std::unordered_map<std::string, mlir::Value> barrier_by_mask;
   std::unordered_map<int64_t, mlir::Value> static_barrier_by_mask;
   PendingSyncState pending_sync_state;
+  bool dependency_sync{false};
+  SyncUnitMask McastBarrierWaitUnits() const;
   std::optional<PendingMcastEpoch> pending_hlink_epoch;
   std::optional<PendingMcastEpoch> pending_vlink_epoch;
   std::vector<PreparedMcastEpoch> prepared_mcast_epochs;

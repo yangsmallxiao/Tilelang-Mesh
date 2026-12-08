@@ -1166,7 +1166,8 @@ void CodeGenTileLangSunMMIO::AddFunction(const GlobalVar &gvar,
     }
   }
 
-  builder_->BeginFunction(gvar->name_hint, args);
+  builder_->BeginFunction(gvar->name_hint, args,
+                          f->HasNonzeroAttr(tl::kCommDependencySyncAttr));
   for (const PendingExternalBuffer &pending : pending_external_buffers) {
     BindExternalBufferLayout(pending);
   }

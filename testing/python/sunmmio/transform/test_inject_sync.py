@@ -1015,7 +1015,7 @@ def test_independent_links_share_one_launch_batch():
     assert "tl.comm_mcast_batch_end" in lines[broadcast_indices[1]]
 
 
-def test_multicast_pre_barrier_completes_unrelated_odma():
+def test_multicast_with_unresolved_sender_completes_pending_odma():
     mod = _apply(
         _make_module(
             lambda src, dst: [
@@ -1038,6 +1038,246 @@ def test_multicast_pre_barrier_completes_unrelated_odma():
     odma_sync = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
     broadcast_index = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
     assert dma_index < odma_sync < broadcast_index
+
+
+@pytest.mark.parametrize(("uses_pending_dst", "unit", "must_wait"), [
+    (False, "odma0", False), (False, "odma1", True), (True, "odma0", True),
+])
+@pytest.mark.parametrize("loop", [False, True])
+def test_multicast_waits_for_producer_and_sender(uses_pending_dst, unit, must_wait, loop):
+    def body(src, dst):
+        scratch = tvm.tir.decl_buffer((32, 32), "bfloat16", name="scratch", scope="shared.rsram")
+
+        source = tvm.tir.decl_buffer((32, 32), "bfloat16", name="global_src") if unit == "odma0" else src
+
+        def copy():
+            return _dma_regions(_region_slice(source, 1, 0, 8), _region_slice(scratch, 2, 0, 8), unit=unit)
+
+        def gather():
+            send = _region_slice(scratch, 1, 0, 8) if uses_pending_dst else _region_slice(src, 1, 16, 8)
+            return _broadcast_regions(send, _region_slice(dst, 2, 0, 8), direction=0)
+
+        if loop:
+            i = tvm.tir.Var("i", "int32")
+            next_op = tvm.tir.For(i, 0, 4, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([gather(), copy()]))
+        else:
+            next_op = gather()
+        seq = tvm.tir.DeclBuffer(scratch, tvm.tir.SeqStmt([copy(), next_op]))
+        return tvm.tir.DeclBuffer(source, seq) if unit == "odma0" else seq
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = mod.script().splitlines()
+    copy_idx = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    gather_idx = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    assert any("T.sunmmio_sync(" in line for line in lines[copy_idx + 1 : gather_idx]) == must_wait
+    if loop and not must_wait:
+        assert "T.sunmmio_sync(1)" in lines[gather_idx + 1]
+
+
+@pytest.mark.parametrize("reuse_weight", [False, True])
+def test_weight_broadcast_waits_for_live_mma_bank(reuse_weight):
+    def body(src, dst):
+        a = tvm.tir.decl_buffer((32, 32), "bfloat16", name="a", scope="shared.asram")
+        ping = tvm.tir.decl_buffer((32, 32), "bfloat16", name="ping", scope="shared.wsram")
+        pong = tvm.tir.decl_buffer((32, 32), "bfloat16", name="pong", scope="shared.wsram")
+        mma = tvm.tir.Evaluate(tvm.tir.call_intrin(
+            "handle", tvm.ir.Op.get("tl.mma_sunmmio"), _region(a, 1), _region(ping, 1),
+            _region(dst, 3), False, False, True, 0,
+        ))
+        seq = tvm.tir.SeqStmt([mma, _broadcast(src, ping if reuse_weight else pong, direction=1)])
+        for buf in (a, ping, pong):
+            seq = tvm.tir.DeclBuffer(buf, seq)
+        return seq
+
+    lines = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body))).script().splitlines()
+    gather_idx = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    assert any("T.sunmmio_sync(4)" in line for line in lines[:gather_idx]) == reuse_weight
+
+
+@pytest.mark.parametrize("between", ["none", "explicit_sync", "broadcast"])
+def test_disjoint_mma_results_wait_for_pending_tc(between):
+    def body(src, dst):
+        a = tvm.tir.decl_buffer((32, 32), "bfloat16", name="a", scope="shared.asram")
+        w = tvm.tir.decl_buffer((32, 32), "bfloat16", name="w", scope="shared.wsram")
+        other = tvm.tir.decl_buffer((32, 32), "bfloat16", name="other", scope="shared.rsram")
+        recv = tvm.tir.decl_buffer((32, 32), "bfloat16", name="recv", scope="shared.wsram")
+
+        def mma(out):
+            return tvm.tir.Evaluate(tvm.tir.call_intrin(
+                "handle", tvm.ir.Op.get("tl.mma_sunmmio"), _region(a, 1), _region(w, 1),
+                _region(out, 3), False, False, True, 0,
+            ))
+
+        stmts = [mma(dst)]
+        if between == "explicit_sync":
+            stmts.append(tvm.tir.Evaluate(tvm.tir.call_intrin(
+                "handle", tvm.ir.Op.get("tl.sunmmio_sync"), 4,
+            )))
+        if between == "broadcast":
+            stmts.append(_broadcast(src, recv, direction=1))
+        stmts.append(mma(other))
+        seq = tvm.tir.SeqStmt(stmts)
+        for buf in (a, w, other, recv):
+            seq = tvm.tir.DeclBuffer(buf, seq)
+        return seq
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = mod.script().splitlines()
+    mmas = [i for i, line in enumerate(lines) if "T.mma_sunmmio" in line]
+    waits = [i for i, line in enumerate(lines) if "T.sunmmio_sync(4)" in line]
+    assert len(waits) == 1
+    assert mmas[0] < waits[0] < mmas[1]
+    if between == "broadcast":
+        broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+        assert mmas[0] < broadcast < waits[0]
+
+
+@pytest.mark.parametrize("dma_first", [True, False])
+@pytest.mark.parametrize("hazard", ["none", "dma_entry", "dma_backedge", "weight_entry", "weight_backedge"])
+def test_loop_tc_wait_crosses_only_independent_transfer_prefix(dma_first, hazard):
+    def body(src, dst):
+        a_ping = tvm.tir.decl_buffer((32, 32), "bfloat16", name="a_ping", scope="shared.asram")
+        a_pong = tvm.tir.decl_buffer((32, 32), "bfloat16", name="a_pong", scope="shared.asram")
+        w_ping = tvm.tir.decl_buffer((32, 32), "bfloat16", name="w_ping", scope="shared.wsram")
+        w_pong = tvm.tir.decl_buffer((32, 32), "bfloat16", name="w_pong", scope="shared.wsram")
+
+        def mma(a, w):
+            return tvm.tir.Evaluate(tvm.tir.call_intrin(
+                "handle", tvm.ir.Op.get("tl.mma_sunmmio"), _region(a, 1), _region(w, 1),
+                _region(dst, 3), False, False, True, 0,
+            ))
+
+        transfers = [_dma(src, a_pong, unit="odma1"), _broadcast(src, w_pong, direction=1)]
+        if not dma_first:
+            transfers.reverse()
+        i = tvm.tir.Var("i", "int32")
+        loop_body = tvm.tir.SeqStmt([
+            *transfers, mma(a_pong, w_pong),
+            _dma(src, a_ping, unit="odma1"), _broadcast(src, w_ping, direction=1),
+            mma(a_pong if hazard == "dma_backedge" else a_ping,
+                w_pong if hazard == "weight_backedge" else w_ping),
+        ])
+        seq = tvm.tir.SeqStmt([
+            mma(a_pong if hazard == "dma_entry" else a_ping,
+                w_pong if hazard == "weight_entry" else w_ping),
+            tvm.tir.For(i, 0, 3, tvm.tir.ForKind.SERIAL, loop_body),
+        ])
+        for buf in (a_ping, a_pong, w_ping, w_pong):
+            seq = tvm.tir.DeclBuffer(buf, seq)
+        return seq
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = mod.script().splitlines()
+    first_mma, second_mma, *_ = [i for i, line in enumerate(lines) if "T.mma_sunmmio" in line]
+    dma = next(i for i, line in enumerate(lines) if "T.dma_copy" in line)
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    wait = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(4)" in line)
+    assert first_mma < wait < second_mma
+    assert (dma < wait) == (not hazard.startswith("dma_") and
+                           (dma_first or not hazard.startswith("weight_")))
+    assert (broadcast < wait) == (not hazard.startswith("weight_") and
+                                 (not dma_first or not hazard.startswith("dma_")))
+    if not dma_first and hazard.startswith("weight_"):
+        assert wait < dma
+    # A sunk backedge wait must also complete the last iteration on loop exit.
+    loop_calls = _calls_in_loop(mod, "i", "tl.sunmmio_sync")
+    assert any(call.args[0].value & 4 for call in loop_calls)
+    assert int(_call_lines(mod, "T.sunmmio_sync")[-1].split("(")[1].split(")")[0]) & 4
+
+
+@pytest.mark.parametrize("extent", [0, 1, "unknown"])
+def test_loop_transfer_wait_handles_zero_single_and_unknown_extent(extent):
+    def body(src, dst):
+        scratch = tvm.tir.decl_buffer((32, 32), "bfloat16", name="scratch", scope="shared.rsram")
+        i = tvm.tir.Var("i", "int32")
+        trip = tvm.tir.Var("trip", "int32") if extent == "unknown" else extent
+        seq = tvm.tir.SeqStmt([
+            _dma(src, dst, unit="odma0"),
+            tvm.tir.For(i, 0, trip, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([
+                _dma(src, scratch, unit="odma1"),
+                _dma(dst, src, unit="odma0"),
+            ])),
+            _dma(dst, scratch, unit="odma1"),
+        ])
+        return tvm.tir.DeclBuffer(scratch, seq)
+
+    mod = _apply(_make_module(body))
+    lines = mod.script().splitlines()
+    loop = next(i for i, line in enumerate(lines) if line.strip().startswith("for i in"))
+    first_wait = next(
+        i for i, line in enumerate(lines)
+        if "T.sunmmio_sync(" in line and
+        int(line.split("T.sunmmio_sync(")[1].split(")")[0]) & 1
+    )
+    # Unknown/zero trips cannot turn an unconditional entry completion into a
+    # body-only wait. Single trips retain the conservative entry rule as well.
+    if extent == 0:
+        assert first_wait > loop
+    else:
+        assert first_wait < loop
+
+
+@pytest.mark.parametrize("unit", ["odma0", "odma1"])
+def test_loop_dma_wait_crosses_transfer_only_on_other_channel(unit):
+    def body(src, dst):
+        scratch = tvm.tir.decl_buffer((32, 32), "bfloat16", name="scratch", scope="shared.rsram")
+        other = tvm.tir.decl_buffer((32, 32), "bfloat16", name="other",
+                                   scope="global" if unit == "odma0" else "shared.rsram")
+        source = tvm.tir.decl_buffer((32, 32), "bfloat16", name="source", scope="global")
+        weights = tvm.tir.decl_buffer((32, 32), "bfloat16", name="weights", scope="global")
+        recv = tvm.tir.decl_buffer((32, 32), "bfloat16", name="recv", scope="shared.wsram")
+        i = tvm.tir.Var("i", "int32")
+        seq = tvm.tir.SeqStmt([
+            _dma(source, dst, unit="odma0"),
+            tvm.tir.For(i, 0, 3, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([
+                _dma(other, scratch, unit=unit),
+                _broadcast(weights, recv, direction=1),
+                _dma(source, dst, unit="odma0"),
+            ])),
+        ])
+        for buf in (scratch, other, source, weights, recv):
+            seq = tvm.tir.DeclBuffer(buf, seq)
+        return seq
+
+    mod = _apply(tilelang.transform.ResolveSunmmioUnit()(_make_module(body)))
+    lines = mod.script().splitlines()
+    _, transfer, *_ = [i for i, line in enumerate(lines) if "T.dma_copy" in line]
+    broadcast = next(i for i, line in enumerate(lines) if "T.broadcast_" in line)
+    wait = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(1)" in line)
+    assert wait < broadcast
+    assert (transfer < wait) == (unit == "odma1")
+
+
+def test_loop_wait_checks_cross_iteration_slices_of_same_storage():
+    def body(src, dst):
+        a = tvm.tir.decl_buffer((32, 32), "bfloat16", name="a", scope="shared.asram")
+        w = tvm.tir.decl_buffer((32, 32), "bfloat16", name="w", scope="shared.wsram")
+        scratch = tvm.tir.decl_buffer((32, 32), "bfloat16", name="scratch", scope="shared.rsram")
+
+        def mma(row):
+            return tvm.tir.Evaluate(tvm.tir.call_intrin(
+                "handle", tvm.ir.Op.get("tl.mma_sunmmio"), _region(a, 1), _region(w, 1),
+                _region_at(dst, 3, row, 0, 1, 32), False, False, True, 0,
+            ))
+
+        i = tvm.tir.Var("i", "int32")
+        seq = tvm.tir.SeqStmt([
+            mma(0),
+            tvm.tir.For(i, 0, 3, tvm.tir.ForKind.SERIAL, tvm.tir.SeqStmt([
+                _dma_regions(_region_at(dst, 1, i, 0, 1, 32), _region_slice(scratch, 2, 0, 1), unit="odma1"),
+                mma(i + 1),
+            ])),
+        ])
+        for buf in (a, w, scratch):
+            seq = tvm.tir.DeclBuffer(buf, seq)
+        return seq
+
+    mod = _apply(_make_module(body))
+    lines = mod.script().splitlines()
+    loop = next(i for i, line in enumerate(lines) if line.strip().startswith("for i in"))
+    wait = next(i for i, line in enumerate(lines) if "T.sunmmio_sync(4)" in line)
+    assert wait < loop
+    assert any(call.args[0].value & 4 for call in _calls_in_loop(mod, "i", "tl.sunmmio_sync"))
 
 
 @pytest.mark.parametrize("control_kind", ["if", "for", "while"])

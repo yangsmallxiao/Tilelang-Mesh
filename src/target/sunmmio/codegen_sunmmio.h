@@ -71,7 +71,8 @@ public:
   virtual void EndModule() = 0;
 
   virtual void BeginFunction(const std::string &name,
-                             const std::vector<BuilderArg> &args) = 0;
+                             const std::vector<BuilderArg> &args,
+                             bool dependency_sync = false) = 0;
   virtual void EndFunction() = 0;
   virtual void EmitReturn() = 0;
 

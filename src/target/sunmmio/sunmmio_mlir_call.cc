@@ -516,15 +516,6 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         << "barrier reached with pending asynchronous operations";
   };
 
-  auto emit_planned_barrier_wait =
-      [&](const std::string &barrier_key,
-          const std::optional<int64_t> &participant_mask,
-          const std::vector<int64_t> &candidates, mlir::Value dynamic_mask) {
-        drain_pending_before_barrier();
-        emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
-                                      dynamic_mask);
-      };
-
   auto odma_sync_unit = [&](mlir::suvm::Unit unit) {
     ICHECK(unit == mlir::suvm::Unit::Odma0 || unit == mlir::suvm::Unit::Odma1);
     return SunmmioMlirContext::ToSyncUnitMask(
@@ -824,9 +815,15 @@ SunMMIOValue SunmmioMlirCall::Call(const std::string &result_name,
         ctx_.builder, type.MakeDebugLoc("broadcast_config"), src, dst,
         send_mask, recv_mask, lane_mask, direction_attr, unit_attr,
         mlir::UnitAttr{});
-    drain_pending_before_barrier();
-    emit_planned_barrier_wait(barrier_key, participant_mask, candidates,
-                              dynamic_participant_mask);
+    // The injected syncs establish memory dependencies before this ready
+    // rendezvous. Finish link epochs before reusing their barrier protocol.
+    emit_sync(ctx_.McastBarrierWaitUnits());
+    ctx_.CloseCompletedMcastEpochs(
+        SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::hlink) |
+            SunmmioMlirContext::ToSyncUnitMask(mlir::suvm::SyncUnits::vlink),
+        type.MakeDebugLoc("multicast_post_barrier"));
+    emit_raw_planned_barrier_wait(barrier_key, participant_mask, candidates,
+                                  dynamic_participant_mask);
     SunmmioMlirContext::PendingMcastEpoch epoch{link_mask,
                                                 sending_odma,
                                                 false,

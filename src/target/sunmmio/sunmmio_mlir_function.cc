@@ -28,7 +28,7 @@ void CloseMcastEpochsAtBoundary(SunmmioMlirContext *ctx, mlir::Location loc) {
   if (!ctx->pending_hlink_epoch && !ctx->pending_vlink_epoch) {
     return;
   }
-  SunmmioMlirContext::SyncUnitMask pending = ctx->PendingSyncUnits();
+  SunmmioMlirContext::SyncUnitMask pending = ctx->McastBarrierWaitUnits();
   if (pending != SunmmioMlirContext::kNoSyncUnits) {
     mlir::suvm::SyncOp::create(
         ctx->builder, loc,
@@ -72,7 +72,7 @@ void CloseCompletedEpochsBeforeControl(SunmmioMlirContext *ctx,
   if (completed == SunmmioMlirContext::kNoSyncUnits) {
     return;
   }
-  SunmmioMlirContext::SyncUnitMask pending = ctx->PendingSyncUnits();
+  auto pending = ctx->McastBarrierWaitUnits();
   if (pending != SunmmioMlirContext::kNoSyncUnits) {
     mlir::suvm::SyncOp::create(
         ctx->builder, loc,

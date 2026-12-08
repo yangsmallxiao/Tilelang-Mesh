@@ -38,8 +38,10 @@ void SuvmSunmmioBuilder::BeginModule() { function_->BeginModule(); }
 void SuvmSunmmioBuilder::EndModule() { function_->EndModule(); }
 
 void SuvmSunmmioBuilder::BeginFunction(const std::string &name,
-                                       const std::vector<BuilderArg> &args) {
+                                       const std::vector<BuilderArg> &args,
+                                       bool dependency_sync) {
   function_->BeginFunction(name, args);
+  ctx_.dependency_sync = dependency_sync;
 }
 
 void SuvmSunmmioBuilder::EndFunction() { function_->EndFunction(); }

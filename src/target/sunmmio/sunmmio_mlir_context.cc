@@ -40,6 +40,18 @@ SunmmioMlirContext::SyncUnitMask SunmmioMlirContext::PendingSyncUnits() const {
   return units;
 }
 
+// Only InjectSunmmioSync-checked TIR can carry independent DMA/TC work
+// through a compiler-generated multicast rendezvous.
+SunmmioMlirContext::SyncUnitMask
+SunmmioMlirContext::McastBarrierWaitUnits() const {
+  using Units = mlir::suvm::SyncUnits;
+  auto pending = PendingSyncUnits();
+  if (dependency_sync)
+    pending &= ~(ToSyncUnitMask(Units::tc) | ToSyncUnitMask(Units::odma0) |
+                 ToSyncUnitMask(Units::odma1));
+  return pending;
+}
+
 void SunmmioMlirContext::CompletePendingSyncUnits(SyncUnitMask units) {
   for (auto it = pending_sync_state.operations.begin();
        it != pending_sync_state.operations.end();) {

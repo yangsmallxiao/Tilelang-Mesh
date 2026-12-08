@@ -28,7 +28,8 @@ public:
   void EndModule() final;
 
   void BeginFunction(const std::string &name,
-                     const std::vector<BuilderArg> &args) final;
+                     const std::vector<BuilderArg> &args,
+                     bool dependency_sync) final;
   void EndFunction() final;
   void EmitReturn() final;
 
